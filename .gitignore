@@ -39,3 +39,10 @@ htmlcov/
 edgar_rmbs/
 data/hmda/*
 !data/hmda/.gitkeep
+
+ginnie_mae_data/raw/
+ginnie_mae_data/processed/
+fha_data/raw/
+fha_data/processed/
+output_file/fha_forescore_loan_tape.csv
+output_file/fha_forescore_loan_tape.parquet

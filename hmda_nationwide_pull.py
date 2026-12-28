@@ -17,7 +17,8 @@ The nationwide CSV is tens of gigabytes. Files are written under data/hmda,
 which git does not track. The slim loan file then receives LifeOfLoanDefault
 and LifeOfLoanPrepayment for its ZIP and origination month. A second file
 rolls those loans up to the 11 Federal Home Loan Bank districts. The district
-score is sum(loan_amount × score) / sum(loan_amount).
+score is sum(loan_amount × score) / sum(loan_amount). Each district also gets
+the min, quartiles, max, standard deviation, and range of its loan scores.
 
 Usage:
   python hmda_nationwide_pull.py --year 2024
@@ -32,6 +33,7 @@ import sys
 import time
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.csv as pacsv
@@ -113,6 +115,19 @@ FHLB_STATE = {
     "04": "San Francisco", "06": "San Francisco", "32": "San Francisco",
     "08": "Topeka", "20": "Topeka", "31": "Topeka", "40": "Topeka",
 }
+FHLB_REGION_ORDER = [
+    "Atlanta", "Boston", "Chicago", "Cincinnati", "Dallas", "Des Moines",
+    "Indianapolis", "New York", "Pittsburgh", "San Francisco", "Topeka",
+]
+
+
+def order_regions(frame):
+    """Same district sequence in every FHLB output file."""
+    frame = frame.copy()
+    frame["fhlb_region"] = pd.Categorical(
+        frame["fhlb_region"], categories=FHLB_REGION_ORDER, ordered=True,
+    )
+    return frame.sort_values("fhlb_region")
 
 
 def build_url(year, conventional, first_lien):
@@ -418,7 +433,7 @@ def attach_scores_and_regions(slim_pq, slim_csv, region_csv, score_path):
 
 
 def _accumulate_regions(totals, region, amount, frame, scored):
-    """Balance-weighted default and prepayment inside each FHLB district."""
+    """Balance-weighted means, plus the loan-level distribution, by FHLB district."""
     work = pd.DataFrame({
         "region": region,
         "amount": amount,
@@ -431,6 +446,7 @@ def _accumulate_regions(totals, region, amount, frame, scored):
         row = totals.setdefault(name, {
             "loans": 0, "scored_loans": 0, "balance": 0.0,
             "default_num": 0.0, "prepay_num": 0.0,
+            "default_scores": [], "prepay_scores": [],
         })
         row["loans"] += int(len(part))
         ok = part.loc[part["scored"]]
@@ -438,26 +454,80 @@ def _accumulate_regions(totals, region, amount, frame, scored):
         row["balance"] += float(ok["amount"].sum())
         row["default_num"] += float((ok["amount"] * ok["forescore_default"]).sum())
         row["prepay_num"] += float((ok["amount"] * ok["forescore_prepayment"]).sum())
+        if len(ok):
+            row["default_scores"].append(ok["forescore_default"].to_numpy(dtype="float64"))
+            row["prepay_scores"].append(ok["forescore_prepayment"].to_numpy(dtype="float64"))
+
+
+def _score_distribution(chunks):
+    """Each scored loan once: min, 25th, median, 75th, max, std, and range."""
+    if not chunks:
+        return {key: None for key in ("min", "p25", "median", "p75", "max", "std", "range")}
+    values = np.concatenate(chunks)
+    q25, median, q75 = np.quantile(values, [0.25, 0.50, 0.75])
+    low = float(values.min())
+    high = float(values.max())
+    return {
+        "min": low,
+        "p25": float(q25),
+        "median": float(median),
+        "p75": float(q75),
+        "max": high,
+        "std": float(values.std(ddof=1)) if len(values) > 1 else None,
+        "range": high - low,
+    }
 
 
 def write_region_file(totals, region_csv):
-    """One row per FHLB district: sum(balance × score) / sum(balance)."""
+    """One row per FHLB district.
+
+    forescore_default and forescore_prepayment are sum(balance × score) / sum(balance).
+    The _min, _p25, _median, _p75, _max, _std, and _range columns describe the
+    scored loans in that district, with each loan counted once.
+    """
     rows = []
     for region, row in totals.items():
         balance = row["balance"]
-        rows.append({
+        record = {
             "fhlb_region": region,
             "loans": row["loans"],
             "scored_loans": row["scored_loans"],
             "balance": balance,
-            "forescore_default": row["default_num"] / balance if balance else None,
-            "forescore_prepayment": row["prepay_num"] / balance if balance else None,
-        })
-    out = pd.DataFrame(rows).sort_values("forescore_default", ascending=False)
+        }
+        record["forescore_default"] = row["default_num"] / balance if balance else None
+        record.update({f"forescore_default_{key}": value
+                       for key, value in _score_distribution(row["default_scores"]).items()})
+        record["forescore_prepayment"] = row["prepay_num"] / balance if balance else None
+        record.update({f"forescore_prepayment_{key}": value
+                       for key, value in _score_distribution(row["prepay_scores"]).items()})
+        rows.append(record)
+    out = order_regions(pd.DataFrame(rows))
     region_csv.parent.mkdir(parents=True, exist_ok=True)
     out.to_csv(region_csv, index=False)
     print(f"Wrote {len(out)} FHLB districts to {region_csv}")
     print(out.to_string(index=False))
+
+
+def write_regions_from_slim(slim_pq, region_csv):
+    """Rebuild the district file from a slim loan file that already has scores."""
+    print(f"Regional statistics from {slim_pq.name}")
+    totals = {}
+    reader = pq.ParquetFile(slim_pq)
+    rows = 0
+    columns = ["census_tract", "loan_amount", "forescore_default", "forescore_prepayment"]
+    for batch in reader.iter_batches(columns=columns, batch_size=500_000):
+        frame = pa.Table.from_batches([batch]).to_pandas()
+        digits = frame["census_tract"].astype("string").str.replace(r"\D", "", regex=True).fillna("")
+        state = digits.str.zfill(11).str[:2]
+        state = state.where(digits.str.fullmatch(r"\d{1,11}").fillna(False) & state.ne("00"))
+        amount = pd.to_numeric(frame["loan_amount"], errors="coerce")
+        scored = (frame["forescore_default"].notna() & frame["forescore_prepayment"].notna()
+                  & amount.gt(0) & state.map(FHLB_STATE).notna())
+        _accumulate_regions(totals, state.map(FHLB_STATE), amount, frame, scored)
+        rows += len(frame)
+        print(f"  {rows:,} rows", end="\r")
+    print()
+    write_region_file(totals, region_csv)
 
 
 def pc_sum_valid(column):

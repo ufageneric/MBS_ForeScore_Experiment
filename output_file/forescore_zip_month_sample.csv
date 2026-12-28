@@ -1,0 +1,9 @@
+zip_code,origination_month,scenario,release,forescore_default,forescore_prepayment,home_value_outlook
+01001,2007-01,baseline,2026Q2,138,73,
+01001,2025-07,baseline,2026Q2,111,89,
+10001,2007-01,baseline,2026Q2,105,67,
+10001,2025-07,baseline,2026Q2,102,68,
+30309,2007-01,baseline,2026Q2,104,80,
+30309,2025-07,baseline,2026Q2,61,132,
+90210,2007-01,baseline,2026Q2,112,57,
+90210,2025-07,baseline,2026Q2,82,59,
